@@ -9,7 +9,7 @@
 // 자전축을 기준으로 회전(경도 = Y축 회전, 위도 = X축 회전)해서 목표 지점이
 // 카메라 정면으로 온다. 회전각 공식은 기존 평면 버전의 텍스처 정렬 방식과
 // 동일한 "본초자오선이 텍스처 가로 50% 지점"이라는 전제로부터 유도했다.
-import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.js';
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js';
 
 // 착지 장소(국가 코드)별 수도 좌표(위도, 경도). 한 언어에 여러 나라가 있을 수 있어
 // (영어: 미국·영국, 아랍어: 사우디아라비아·이집트) 언어가 아니라 장소 단위로 둔다.
@@ -83,21 +83,17 @@ const MOON_ORBIT_FLATTEN = 0.38;    // 궤도 짧은반지름 / 긴반지름(.he
 const MOON_ORBIT_TILT_DEG = -30;    // 궤도 기울기(.hero-orbits의 rotate와 같은 값)
 const MOON_PERIOD_MS = 60000;       // 한 바퀴 도는 시간
 const MOON_FADE_MS = 450;           // 나타나고 사라지는 시간
-// 주간·야경 텍스처는 가벼운 저해상도판으로 먼저 띄우고, 기기가 감당할 수 있으면 뒤에서 고해상도판을
-// 받아 바꿔 끼운다(확대해도 지형·도시 불빛이 뭉개지지 않게). 모두 NASA 퍼블릭 도메인:
-// 주간은 Blue Marble Next Generation 2004년 7월판(지형·해저 지형) — 저해상도판은 5400×2700 원본,
-// 고해상도판은 21600×10800을 8192×4096으로 줄인 것. 야경은 Black Marble 2016 — 저해상도판은
-// 0.1°판(3600×1800) 원본, 고해상도판은 3km판(13500×6750)을 8192×4096으로 줄인 것.
-const DAY_TEXTURE_URL = 'assets/earth-texture.jpg';
-const DAY_TEXTURE_HD_URL = 'assets/earth-texture-8k.jpg';
-const NIGHT_TEXTURE_URL = 'assets/earth-lights.jpg';
-const NIGHT_TEXTURE_HD_URL = 'assets/earth-lights-8k.jpg';
-const HD_TEXTURE_SIZE = 8192;
-const HD_TEXTURE_MIN_MEMORY_GB = 4; // navigator.deviceMemory가 이보다 작은 기기는 저해상도판 유지
-const HD_SWAP_GAP_MS = 800;         // 두 고해상도 텍스처의 GPU 업로드 끊김이 겹치지 않도록 두는 간격
-// 8K 텍스처를 한 번에 GPU에 올리면 메인 스레드가 약 250ms 멈춘다. 이 높이의 가로 띠로 나눠 한 프레임에
-// 한 띠씩(띠 하나 약 4ms) 올리면 16프레임에 걸쳐 끊김 없이 올라간다.
-const HD_UPLOAD_STRIP_ROWS = 256;
+// 지구 텍스처는 두 단계다. 인트로에는 5K(주간 5400×2700, 야간 3600×1800)를 쓰고 index.html <head>가 가장 먼저
+// 요청해 둔다. 나라를 확대하면 더 큰 텍스처가 필요하므로, 인트로가 끝난 뒤 PC는 8K(8192×4096)로 바꿔 끼운다.
+// 모두 NASA 퍼블릭 도메인: 주간은 Blue Marble Next Generation 2004년 7월판(지형·해저 지형),
+// 야경은 Black Marble 2016.
+const globeTextureUrl = (kind, tier) => `assets/earth-${kind}-${tier}.webp`;
+const GLOBE_TEXTURE_JPG = { day: 'assets/earth-texture.jpg', night: 'assets/earth-lights.jpg' }; // WebP를 받거나 읽지 못했을 때(평면 지구본과 같은 파일)
+const HD_TEXTURE_WIDTH = 8192;
+const HD_TEXTURE_MIN_MEMORY_GB = 4; // navigator.deviceMemory가 이보다 작은 기기는 큰 텍스처로 바꾸지 않는다
+const TEXTURE_STRIP_ROWS = 128;     // 텍스처를 이 높이의 가로 띠로 나눠 올린다
+const TEXTURE_UPLOAD_BUDGET_MS = 4; // 한 프레임에 텍스처를 올리는 데 쓰는 시간(메인 스레드)
+const PROGRAMS_TIMEOUT_MS = 3000;   // 셰이더 준비를 이보다 오래 기다리지는 않는다
 const HERO_GLOBE_MARKER_COLOR = 0x39ff14; // 형광 녹색(neon green)
 const HERO_GLOBE_MARKER_OPACITY = 0.7; // 핀포인트(코어 점) 투명도
 const MARKER_LANDED_SCALE = 0.6; // 착지(확대) 시 마커가 작아지는 배율 — 카메라가 가까워져 원근감으로도 커 보이므로, 마커 자체는 반비례로 줄여 균형을 맞춘다
@@ -109,6 +105,7 @@ let moonRenderer = null;
 let moonScene, moonCamera, moonMesh, moonLight;
 let moonEl = null;
 let moonOpacity = 0;
+let moonReady = false; // 달의 셰이더와 텍스처가 준비됐는지
 const sunWorldDir = new THREE.Vector3(0, 0, 1); // 실시간 태양 방향(world) — 지구본 셰이더와 달 조명이 함께 쓴다
 let globeShaderUniforms = null; // 지구본 커스텀 셰이더의 uniforms(day/night 텍스처 블렌딩용). init()의 onBeforeCompile에서 채워진다
 let globeMesh = null;
@@ -116,32 +113,38 @@ let globeMaterial = null;
 let graticuleMesh = null;
 let dayTextureLoaded = false;
 let nightTextureLoaded = false;
+let nightTextureSettled = false;   // 야간 텍스처를 다 올렸거나 포기했는지
 let activeNightTexture = null;     // 셰이더의 nightMap이 가리키는 텍스처(고해상도판이 오면 교체된다)
 let hdTextureUpgradeStarted = false;
-const pendingHdSwaps = [];         // 디코딩까지 끝나 교체를 기다리는 고해상도 텍스처 { img, swapIn }
-let hdUpload = null;               // 띠 단위로 올리는 중인 고해상도 텍스처 { img, swapIn, texture, row, strip, failed }
-const hdStripOffset = new THREE.Vector2();
-let lastHdSwapAt = -Infinity;
 let travelling = false;            // 나라로 이동·착지·다시 줌아웃하는 애니메이션 중(이때는 텍스처 교체를 미룬다)
 let textureFadeStart = null;
 let currentTextureFade = 0; // 0: 뼈대만 표시, 0 -> 1: 텍스처 및 언어/국기 아이콘 동시 페이드인
-let gridFormationStart = 0; // 인트로 시작 시각(흰 점선 도면이 나타난 때)
 const TEXTURE_FADE_MS = 2400;  // 위성 텍스처가 북동쪽부터 남서쪽으로 대각선을 따라 차례로 입혀지는 시간
 const GLOBE_GROW_MS = 1100;    // 인트로: 투명 지구본(위경도선)이 점 크기에서 원래 크기로 펼쳐지는 시간
 const GLOBE_GROW_FROM = 0.02;  // 펼쳐지기 시작할 때의 크기(원래 지름의 2%)
 const GLOBE_GROW_EASING = 'cubic-bezier(0.16, 1, 0.3, 1)'; // 처음엔 빠르게 퍼지다 끝에서 사뿐히 멈춘다
-// 텍스처를 입히기 전 도면(투명 지구본의 흰 점선 위경도선)만 보여 주는 최소 시간: 다 펼쳐지자마자 입힌다
-const GRID_MIN_SOLO_MS = GLOBE_GROW_MS;
+let globeGrown = false;        // 투명 지구본이 다 펼쳐졌는지 — 펼쳐지자마자 텍스처를 입힌다
+let announceGrown;
+const whenGrown = new Promise((resolve) => { announceGrown = resolve; });
+const NIGHT_TEXTURE_WAIT_MS = 600; // 야간 텍스처(도시 불빛)가 늦으면 이만큼만 기다렸다가 입히기 시작한다
 const REVEAL_EDGE = 0.3;       // 입히기 경계(빛 띠)의 폭 — 북동 방향 투영값(-1~1) 기준, 약 17°
 const FLAGS_START_COAT = 0.98; // 텍스처가 이만큼(눈으로 보기에 다) 입혀지는 순간 국기가 나오기 시작한다
 const FLAG_STAGGER_MS = 160;   // 각 국가별 등장 간격(14개국이 약 2.7초 안에 모두 나타난다)
 const FLAG_APPEAR_MS = 600;    // 각 핀이 부드럽게 팝업되는 시간
-let flagsStartTime = null;     // 국기가 나오기 시작한 시각(performance.now)
+let flagsStartTime = null;     // 국기가 나오기 시작한 시각(introClock)
+// 인트로(입히기·국기 등장) 전용 시계(ms). 화면이 멈춘 동안은 거의 흐르지 않으므로, 기기가 잠깐 멈추거나 다른 탭에
+// 다녀와도 장면을 건너뛰지 않고 이어서 재생된다.
+let introClock = 0;
+const MAX_STEP_MS = 100; // 화면이 멈췄다 이어질 때 한 프레임에 나아가는 최대 시간
+let flagsUnlocked = false;     // 텍스처를 끝내 받지 못해 격자 위에 바로 국기를 띄우는지
+const TEXTURE_GIVE_UP_MS = 8000; // 다 펼쳐진 뒤 이만큼 기다려도 텍스처가 없으면 국기부터 띄운다
+let globeGrownClock = null;    // 다 펼쳐진 시각(introClock)
+let introDoneAnnounced = false;
 const globeReveal = { value: 0 }; // 텍스처가 입혀진 정도(0~1). 지구본 셰이더의 uReveal과 같은 객체라 값만 바꾸면 된다
 const GRATICULE_OPACITY = 0.9; // 인트로(블루프린트)에서 흰 점선 위경도선의 불투명도
 const GRATICULE_LABEL_HEIGHT = 0.03; // 각도 표기 글자판 높이(반지름 1 기준 — 지름 640px 지구본에서 약 10px)
 const GRATICULE_LABEL_FONT = '600 40px Consolas, "SF Mono", Menlo, "Courier New", monospace';
-let graticuleLabels = null; // 인트로 도면의 위도·경도 각도 표기(THREE.Group)
+let graticuleLabels = null; // 인트로 도면의 위도·경도 각도 표기(한 번에 그리는 THREE.Mesh)
 let container = null;
 let ready = false;
 let pendingMove = null; // init() 전에 들어온 이동 요청 { lang, place }
@@ -210,6 +213,7 @@ let zoomTargetMag = 1;
 let zoomMag = 1;
 let frameScale = 1;               // 현재 원형 프레임 배율(1 = 원래 크기)
 let coverScale = 1;               // 원이 화면(뷰포트)을 빈틈없이 덮는 배율 — 이 이상은 카메라 줌으로 넘긴다
+let globeSize = 640;              // 지구본 원의 배치상 지름(px). 매 프레임 읽으면 배치 계산이 강제되므로 크기가 바뀔 때만 잰다
 let hudEl = null;                 // 국기 레이어를 담은 .hero-globe-hud — 지구본 원과 같은 배율로 커진다
 let resolutionTimer = null;
 const activePointers = new Map(); // 누르고 있는 포인터들(pointerId → {x, y}) — 두 손가락이면 핀치
@@ -313,8 +317,9 @@ function updateSunLight(now) {
   if (globeShaderUniforms) globeShaderUniforms.sunDirection.value.copy(sunWorldDir);
 }
 
+const reducedMotionQuery = window.matchMedia('(prefers-reduced-motion: reduce)');
 function prefersReducedMotion() {
-  return window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  return reducedMotionQuery.matches;
 }
 
 // 한국(ko) 착지가 끝난 뒤 구글어스스튜디오 영상을 지구본 위에 페이드인하며 재생한다.
@@ -378,178 +383,307 @@ function latLonToLocalPosition(lat, lon, radius) {
   );
 }
 
-// 이미지를 받아 브라우저의 백그라운드 스레드에서 미리 디코딩(img.decode)해 둔다. 그냥 두면 큰
-// JPEG의 디코딩이 GPU에 올리는 순간 메인 스레드에서 한꺼번에 일어나 애니메이션이 끊긴다.
-function loadDecodedImage(url) {
-  const img = new Image();
-  img.decoding = 'async';
-  img.src = url;
-  return img.decode().then(() => img);
+// ---- 텍스처 불러오기 ----
+// 큰 이미지를 <img>로 받아 그대로 GPU에 올리면 디코딩·자르기·복사가 메인 스레드에서 한꺼번에 일어나 화면이
+// 0.1~0.5초씩 멈춘다. 그래서 디코딩과 자르기는 워커가 하고, 메인 스레드는 넘겨받은 가로 띠를 한 프레임에
+// 조금씩 GPU에 올리기만 한다(stepTextureUploads).
+const TEXTURE_WORKER_SOURCE = `
+  const bitmaps = new Map();
+  self.onmessage = async ({ data }) => {
+    const { id } = data;
+    if (data.drop) { if (bitmaps.has(id)) bitmaps.get(id).close(); bitmaps.delete(id); return; }
+    try {
+      if (data.blob) {
+        const bitmap = await createImageBitmap(data.blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+        bitmaps.set(id, bitmap);
+        self.postMessage({ id, width: bitmap.width, height: bitmap.height });
+        return;
+      }
+      const bitmap = bitmaps.get(id);
+      const rows = Math.min(data.rows, bitmap.height - data.row);
+      const strip = await createImageBitmap(bitmap, 0, data.row, bitmap.width, rows, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' });
+      if (data.row + rows >= bitmap.height) { bitmap.close(); bitmaps.delete(id); }
+      self.postMessage({ id, row: data.row, rows, strip }, [strip]);
+    } catch (error) {
+      bitmaps.delete(id);
+      self.postMessage({ id, error: String(error) });
+    }
+  };`;
+// iOS·Safari 16 이하의 createImageBitmap은 쓰지 않는다(three.js의 GLTFLoader와 같은 기준). Firefox도 쓰지 않는다 — 워커에서
+// 불러도 메인 스레드에서 디코딩하고, 잘라 준 띠마다 사진 전체를 올린다. 이런 브라우저는 <img>로 5K만 올린다
+const canStreamTextures = (() => {
+  const version = (pattern) => Number((pattern.exec(navigator.userAgent) || [])[1] || Infinity);
+  return 'createImageBitmap' in window && 'Worker' in window
+    && version(/(?:iPhone|iPad|iPod)[^)]* OS (\d+)_/) >= 17 && version(/Version\/(\d+)\S* Safari/) >= 17 && !/Firefox\//.test(navigator.userAgent);
+})();
+const textureJobs = new Map(); // 올리는 중인 텍스처들(id → 작업). 먼저 들어온 것부터 올린다
+let textureWorker = null;
+let nextTextureJobId = 1;
+
+function getTextureWorker() {
+  if (!textureWorker) {
+    const source = URL.createObjectURL(new Blob([TEXTURE_WORKER_SOURCE], { type: 'text/javascript' }));
+    textureWorker = new Worker(source);
+    textureWorker.onmessage = ({ data }) => onTextureWorkerMessage(data);
+    textureWorker.onerror = () => {
+      textureWorker = null; // 고장 난 워커에 다음 텍스처를 맡기면 답이 오지 않는다
+      for (const job of [...textureJobs.values()]) failTextureJob(job, new Error('texture worker failed'));
+    };
+  }
+  return textureWorker;
 }
 
-// THREE.TextureLoader처럼 빈 텍스처를 먼저 돌려주고 이미지가 준비되면 채우되, 디코딩까지 끝난 뒤에 채운다
-function loadDecodedTexture(url, onLoad, onError) {
-  const texture = new THREE.Texture();
-  loadDecodedImage(url).then((img) => {
-    texture.image = img;
-    texture.needsUpdate = true;
-    if (onLoad) onLoad(texture);
-  }, onError);
+function onTextureWorkerMessage(data) {
+  const job = textureJobs.get(data.id);
+  if (!job) { if (data.strip) data.strip.close(); return; }
+  if (data.error) { failTextureJob(job, new Error(data.error)); return; }
+  if (data.strip) {
+    job.strips.push(data);
+    // 사파리는 메모리가 모자라면 오류 대신 1×1 크기의 빈 그림을 돌려준다
+    if (data.strip.width !== job.width || data.strip.height !== data.rows) failTextureJob(job, new Error('empty texture strip'));
+    return;
+  }
+  if (Math.max(data.width, data.height) > renderer.capabilities.maxTextureSize) { failTextureJob(job, new Error('texture too large')); return; }
+  job.width = data.width;
+  job.height = data.height;
+  // 한 띠를 올리는 동안 다음 띠를 미리 잘라 두도록 몇 개씩 앞서 부탁한다
+  for (let i = 0; i < 3; i++) requestTextureStrip(job);
+}
+
+function requestTextureStrip(job) {
+  if (job.requested >= job.height) return;
+  getTextureWorker().postMessage({ id: job.id, row: job.requested, rows: TEXTURE_STRIP_ROWS });
+  job.requested += TEXTURE_STRIP_ROWS;
+}
+
+function failTextureJob(job, error) {
+  textureJobs.delete(job.id);
+  if (textureWorker) textureWorker.postMessage({ id: job.id, drop: true });
+  job.strips.forEach(({ strip }) => strip.close());
+  if (job.texture) job.texture.dispose();
+  job.reject(error);
+}
+
+function setUpGlobeTexture(texture) {
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.minFilter = THREE.LinearMipmapLinearFilter;
+  texture.magFilter = THREE.LinearFilter;
+  // 구체 가장자리처럼 비스듬히 보이는 면과 확대했을 때 텍스처가 뭉개지지 않도록 비등방성 필터링을 최대로
+  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+  texture.flipY = false; // 뒤집는 데도 픽셀 복사가 들므로 그대로 올리고, 대신 구의 텍스처 좌표를 뒤집어 둔다(flipTextureCoords)
+  texture.generateMipmaps = true;
+  texture.needsUpdate = true;
   return texture;
 }
 
-// 주간·야간 텍스처가 모두 뜬 뒤(첫 화면 로딩과 대역폭을 다투지 않게) 고해상도판을 받아 백그라운드에서
-// 디코딩해 두고, GPU 업로드와 교체(주간은 material.map, 야경은 셰이더의 nightMap)는 animate()가
-// 지구본이 한가할 때 하나씩 처리한다(processHdTextureSwap). 8K 텍스처를 못 올리는 기기나 메모리가
-// 적은 기기(deviceMemory는 크롬 계열만 제공)는 그대로 둔다. 하나가 실패해도 다른 하나는 따로 교체된다.
-function maybeUpgradeGlobeTextures() {
-  if (hdTextureUpgradeStarted || !dayTextureLoaded || !nightTextureLoaded) return;
-  hdTextureUpgradeStarted = true;
-  if (renderer.capabilities.maxTextureSize < HD_TEXTURE_SIZE) return;
-  if (navigator.deviceMemory && navigator.deviceMemory < HD_TEXTURE_MIN_MEMORY_GB) return;
-  detectFlippedBitmapSupport().then((supported) => { flippedBitmapSupported = supported; });
+// 받은 파일을 워커에서 디코딩해 나눠 올린 텍스처. calmOnly면 지구본이 한가할 때만 올린다
+function streamTexture(blob, { calmOnly = false } = {}) {
+  return new Promise((resolve, reject) => {
+    const job = { id: nextTextureJobId++, calmOnly, resolve, reject, width: 0, height: 0, requested: 0, texture: null, strips: [] };
+    textureJobs.set(job.id, job);
+    try {
+      getTextureWorker().postMessage({ id: job.id, blob });
+    } catch (error) {
+      failTextureJob(job, error);
+    }
+  });
+}
 
-  const queueHd = (url, label, swapIn) => loadDecodedImage(url).then(
-    (img) => { pendingHdSwaps.push({ img, swapIn }); },
-    (error) => console.warn(`[hero-globe-3d] 고해상도 ${label} 텍스처 로드 실패, 저해상도판을 계속 씁니다`, error)
-  );
-  queueHd(NIGHT_TEXTURE_HD_URL, '야경', (hdTexture) => {
-    const previous = activeNightTexture;
-    activeNightTexture = hdTexture;
-    if (globeShaderUniforms) globeShaderUniforms.nightMap.value = hdTexture;
-    if (previous) previous.dispose();
+// 워커나 createImageBitmap을 쓸 수 없는 브라우저: <img>로 디코딩해 한 번에 올린다
+function loadTextureWithImage(blob) {
+  const img = new Image();
+  img.src = URL.createObjectURL(blob);
+  return img.decode().then(() => {
+    const texture = setUpGlobeTexture(new THREE.Texture(img));
+    renderer.initTexture(texture);
+    URL.revokeObjectURL(img.src);
+    return texture;
   });
-  queueHd(DAY_TEXTURE_HD_URL, '주간', (hdTexture) => {
-    if (!globeMaterial) return;
-    const previous = globeMaterial.map;
-    globeMaterial.map = hdTexture;
-    if (previous) previous.dispose();
+}
+
+function fetchBlob(url, priority) {
+  return fetch(url, { priority }).then((response) => {
+    if (!response.ok) throw new Error(`${response.status} ${url}`);
+    return response.blob();
   });
+}
+
+// 인트로에 쓰는 지구 텍스처 한 장. index.html <head>가 미리 요청해 둔 응답이 있으면 이어받고, WebP를 받거나 읽지
+// 못하면 JPG로 다시 받는다
+function loadGlobeTexture(kind) {
+  const early = window.heroGlobeTextures;
+  const toTexture = (blob) => (canStreamTextures ? streamTexture(blob) : Promise.reject()).catch(() => loadTextureWithImage(blob));
+  return ((early && early[kind]) || fetchBlob(globeTextureUrl(kind, '5k'), 'high')).then(toTexture)
+    .catch(() => fetchBlob(GLOBE_TEXTURE_JPG[kind], 'high').then(toTexture));
+}
+
+// 주간을 먼저 올린다 — 지구본이 다 펼쳐지는 순간 바로 입혀야 하는 텍스처다
+function loadGlobeTextures() {
+  hdTextureUpgradeStarted = false;
+  const day = loadGlobeTexture('day').then((texture) => {
+    setGlobeTexture('day', texture);
+    dayTextureLoaded = true;
+    if (shouldSkipIntro()) {
+      globeReveal.value = 1.0;
+      currentTextureFade = 1.0;
+    }
+  });
+  const night = loadGlobeTexture('night').then((texture) => {
+    setGlobeTexture('night', texture);
+    nightTextureLoaded = true;
+  });
+  day.catch((error) => {
+    console.warn('[hero-globe-3d] 지구(주간) 텍스처 로드 실패, 격자 지구본으로 진행합니다', error);
+    flagsUnlocked = true;
+  });
+  night.catch((error) => console.warn('[hero-globe-3d] 지구(야간) 텍스처 로드 실패, 야경 표현 없이 진행합니다', error))
+    .then(() => { nightTextureSettled = true; });
+  Promise.all([day, night]).then(upgradeGlobeTextures, () => {});
+}
+
+// 매 프레임 불려, 정해 둔 시간 안에서 준비된 띠를 GPU에 올린다
+function stepTextureUploads() {
+  if (!textureJobs.size) return;
+  const deadline = performance.now() + TEXTURE_UPLOAD_BUDGET_MS;
+  for (const job of textureJobs.values()) {
+    if (job.calmOnly && !isGlobeCalm()) continue;
+    while (job.strips.length) {
+      uploadTextureStrip(job, job.strips.shift());
+      if (performance.now() >= deadline) return;
+    }
+  }
+}
+
+function uploadTextureStrip(job, { row, rows, strip }) {
+  const gl = renderer.getContext();
+  if (!job.texture) {
+    job.texture = setUpGlobeTexture(new THREE.DataTexture(null, job.width, job.height));
+    job.texture.unpackAlignment = 4;
+    job.texture.source.dataReady = false; // 저장 공간(밉맵 단계 포함)만 잡아 두고 픽셀은 띠마다 채운다
+    renderer.initTexture(job.texture);
+  }
+  // renderer.copyTextureToTexture()는 띠마다 GPU 상태를 되묻느라 몇 ms씩 기다리므로 직접 올린다
+  renderer.state.bindTexture(gl.TEXTURE_2D, renderer.properties.get(job.texture).__webglTexture);
+  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+  gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4);
+  gl.texSubImage2D(gl.TEXTURE_2D, 0, 0, row, gl.RGBA, gl.UNSIGNED_BYTE, strip);
+  strip.close();
+  const isLast = row + rows >= job.height;
+  if (isLast) gl.generateMipmap(gl.TEXTURE_2D);
+  renderer.state.unbindTexture();
+  if (isLast) {
+    textureJobs.delete(job.id);
+    job.resolve(job.texture);
+  } else {
+    requestTextureStrip(job);
+  }
+}
+
+// 텍스처를 뒤집지 않고 올리는 만큼 구의 세로 텍스처 좌표를 뒤집는다
+function flipTextureCoords(geometry) {
+  const uv = geometry.attributes.uv;
+  for (let i = 0; i < uv.count; i++) uv.setY(i, 1 - uv.getY(i));
+  return geometry;
+}
+
+// 8K 텍스처는 GPU 메모리를 두 장에 약 360MB 쓰므로 PC에서만 받는다. 터치 기기(트랙패드를 붙인 아이패드 포함),
+// 메모리가 적은 기기, 데이터 절약 모드는 인트로의 5K(약 110MB)를 그대로 쓴다.
+function canUseHdTextures() {
+  if (!canStreamTextures || (navigator.connection && navigator.connection.saveData)) return false;
+  if (navigator.deviceMemory && navigator.deviceMemory < HD_TEXTURE_MIN_MEMORY_GB) return false;
+  if (/Mac/.test(navigator.platform) && navigator.maxTouchPoints > 1) return false;
+  return window.matchMedia('(hover: hover) and (pointer: fine)').matches && renderer.capabilities.maxTextureSize >= HD_TEXTURE_WIDTH;
+}
+
+// 주간·야간 텍스처가 모두 올라간 뒤 더 큰 판을 받아, 지구본이 한가할 때 바꿔 끼운다. 디코딩한 원본이 8K는 한
+// 장에 134MB라 한 번에 한 장씩 처리한다. 하나가 실패해도 다른 하나는 따로 교체된다.
+async function upgradeGlobeTextures() {
+  if (hdTextureUpgradeStarted) return;
+  hdTextureUpgradeStarted = true;
+  for (const [kind, label] of canUseHdTextures() ? [['day', '주간'], ['night', '야경']] : []) {
+    try {
+      const blob = await fetchBlob(globeTextureUrl(kind, '8k'), 'low');
+      setGlobeTexture(kind, await streamTexture(blob, { calmOnly: true }));
+    } catch (error) {
+      console.warn(`[hero-globe-3d] 고해상도 ${label} 텍스처 로드 실패, 저해상도판을 계속 씁니다`, error);
+    }
+  }
+  if (textureWorker && !textureJobs.size) { // 더 올릴 텍스처가 없다
+    textureWorker.terminate();
+    textureWorker = null;
+  }
+}
+
+function setGlobeTexture(kind, texture) {
+  const previous = kind === 'day' ? globeMaterial.map : activeNightTexture;
+  if (kind === 'day') {
+    globeMaterial.map = texture;
+  } else {
+    activeNightTexture = texture;
+    if (globeShaderUniforms) globeShaderUniforms.nightMap.value = texture;
+  }
+  if (previous) previous.dispose();
 }
 
 // 인트로(위경도선 형성·텍스처 페이드인·국기 순차 등장), 나라 이동 애니메이션, 사용자의 드래그·확대·관성
 // 회전 중에는 텍스처를 올리는 부담이 눈에 띄므로, 이런 움직임이 없을 때만 올린다.
-function isGlobeCalm(now) {
+function isGlobeCalm() {
   if (currentTextureFade < 1 || travelling) return false;
   // 국기는 텍스처가 다 입혀진 뒤에도 약 2.7초 동안 하나씩 튀어나오므로, 마지막 국기가 다 나올 때까지 기다린다
   if (flagsActive && flagEntries.length && (flagsStartTime === null
-    || now - flagsStartTime < (flagEntries.length - 1) * FLAG_STAGGER_MS + FLAG_APPEAR_MS)) return false;
+    || introClock - flagsStartTime < (flagEntries.length - 1) * FLAG_STAGGER_MS + FLAG_APPEAR_MS)) return false;
   if (dragState || pinchState || cardGrab || activePointers.size) return false;
   if (flingVelocity.yaw || flingVelocity.pitch) return false;
   return Math.abs(zoomTargetMag - zoomMag) < 1e-3;
 }
 
-// 띠는 createImageBitmap이 메인 스레드 밖에서 잘라 위아래를 뒤집어 둔다(ImageBitmap은 WebGL의 FLIP_Y를
-// 무시하므로). 이 옵션을 무시하는 브라우저에서는 띠가 뒤섞여 보이므로, 1×2px 그림으로 먼저 확인해 두고
-// 지원하지 않으면 한 번에 올리는 방식을 쓴다.
-let flippedBitmapSupported = null;
-function detectFlippedBitmapSupport() {
-  if (typeof createImageBitmap !== 'function') return Promise.resolve(false);
-  const probe = document.createElement('canvas');
-  probe.width = 1;
-  probe.height = 2;
-  const probeCtx = probe.getContext('2d');
-  probeCtx.fillStyle = '#f00';
-  probeCtx.fillRect(0, 0, 1, 1);
-  probeCtx.fillStyle = '#00f';
-  probeCtx.fillRect(0, 1, 1, 1);
-  return createImageBitmap(probe, { imageOrientation: 'flipY' }).then((bitmap) => {
-    const check = document.createElement('canvas');
-    check.width = 1;
-    check.height = 2;
-    const checkCtx = check.getContext('2d');
-    checkCtx.drawImage(bitmap, 0, 0);
-    bitmap.close();
-    return checkCtx.getImageData(0, 0, 1, 1).data[2] > 128; // 뒤집혔으면 맨 윗줄이 파랑
-  }).catch(() => false);
-}
-
-// 한가한 프레임에 대기 중인 고해상도 텍스처를 가로 띠(HD_UPLOAD_STRIP_ROWS)로 나눠 한 프레임에 한 띠씩
-// GPU에 올리고, 다 올라가면 바꿔 끼운다. 저장 공간은 처음에 한 번만 잡고, 밉맵은 마지막 띠에서 한 번만 만든다.
-// 두 장이 연달아 올라가지 않도록 HD_SWAP_GAP_MS만큼 간격을 둔다.
-function processHdTextureSwap(now) {
-  if (!hdUpload && !pendingHdSwaps.length) return;
-  if (!isGlobeCalm(now)) return;
-  if (hdUpload) {
-    uploadNextHdStrip();
-    return;
-  }
-  if (now - lastHdSwapAt < HD_SWAP_GAP_MS || flippedBitmapSupported === null) return;
-  const { img, swapIn } = pendingHdSwaps.shift();
-  if (!flippedBitmapSupported) {
-    swapInWholeHdTexture(img, swapIn);
-    return;
-  }
-  const texture = new THREE.DataTexture(null, img.naturalWidth, img.naturalHeight);
-  texture.source.dataReady = false; // 저장 공간만 잡아 두고 픽셀은 띠마다 채운다
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.minFilter = THREE.LinearMipmapLinearFilter;
-  texture.magFilter = THREE.LinearFilter;
-  texture.flipY = false; // 띠를 만들 때 이미 뒤집었다
-  texture.unpackAlignment = 4;
-  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  texture.generateMipmaps = true; // 할당할 때 밉맵 단계까지 자리를 잡도록 켰다가
-  texture.needsUpdate = true;
-  renderer.initTexture(texture);
-  texture.generateMipmaps = false; // 띠마다 밉맵을 다시 만들지 않도록 끈다(마지막 띠에서 다시 켠다)
-  hdUpload = { img, swapIn, texture, row: 0, strip: null, failed: false };
-  cropNextHdStrip(hdUpload);
-}
-
-function cropNextHdStrip(job) {
-  const rows = Math.min(HD_UPLOAD_STRIP_ROWS, job.img.naturalHeight - job.row);
-  createImageBitmap(job.img, 0, job.row, job.img.naturalWidth, rows, { imageOrientation: 'flipY', premultiplyAlpha: 'none' })
-    .then((bitmap) => { job.strip = bitmap; }, () => { job.failed = true; });
-}
-
-function uploadNextHdStrip() {
-  const job = hdUpload;
-  if (job.failed) {
-    // 띠를 만들지 못하면(메모리 부족 등) 한 번에 올리는 방식으로 되돌린다
-    job.texture.dispose();
-    hdUpload = null;
-    swapInWholeHdTexture(job.img, job.swapIn);
-    return;
-  }
-  if (!job.strip) return; // 다음 띠를 아직 자르는 중이면 다음 프레임에
-  const { img, texture, strip } = job;
-  const rows = strip.height;
-  const isLast = job.row + rows >= img.naturalHeight;
-  texture.generateMipmaps = isLast; // copyTextureToTexture는 generateMipmaps가 켜져 있을 때만 밉맵을 만든다
-  // 원본의 위쪽 띠일수록 텍스처(아래가 v=0)의 위쪽에 들어간다
-  renderer.copyTextureToTexture(new THREE.Texture(strip), texture, null, hdStripOffset.set(0, img.naturalHeight - job.row - rows));
-  strip.close();
-  job.strip = null;
-  job.row += rows;
-  if (isLast) {
-    hdUpload = null;
-    job.swapIn(texture);
-    lastHdSwapAt = performance.now();
-    return;
-  }
-  cropNextHdStrip(job);
-}
-
-function swapInWholeHdTexture(img, swapIn) {
-  const texture = new THREE.Texture(img);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  texture.needsUpdate = true;
-  renderer.initTexture(texture); // 렌더 도중이 아니라 지금 올려 둔다
-  swapIn(texture);
-  lastHdSwapAt = performance.now();
-}
-
 // 인트로: 투명 지구본(위경도선)이 중심의 점 크기에서 원래 크기로 펼쳐진다. CSS는 .is-grown이 붙기
-// 전까지 지구본을 0 크기로 숨겨 두므로, 인트로가 아니어도 붙인다.
+// 전까지 지구본을 보이지 않을 만큼 옅게(opacity 0.001) 숨겨 두므로, 인트로가 아니어도 붙인다.
 function growGlobe(playIntro) {
   container.classList.add('is-grown');
-  if (!playIntro || prefersReducedMotion()) return;
+  if (!playIntro || prefersReducedMotion()) {
+    globeGrown = true;
+    announceGrown();
+    return;
+  }
   const base = 'translate(-50%, -50%)';
-  container.animate(
+  const animation = container.animate(
     [{ transform: `${base} scale(${GLOBE_GROW_FROM})` }, { transform: `${base} scale(1)` }],
     { duration: GLOBE_GROW_MS, easing: GLOBE_GROW_EASING }
   );
+  const finish = () => { globeGrown = true; announceGrown(); };
+  if (animation.finished) animation.finished.then(finish, finish);
+  window.setTimeout(finish, GLOBE_GROW_MS + 1000); // 끝났다는 신호가 오지 않아도 국기는 나와야 한다
+}
+
+// 브라우저를 막 켠 직후에는 첫 화면(우주 배경 등)을 그리느라 0.2~0.7초씩 멈춘다. 그 사이에 지구본이 커지기 시작하면
+// 앞부분이 건너뛰어 보이므로, 첫 화면이 표시되고 프레임이 제때 이어질 때까지 기다린다. 이미 쓰던 브라우저에서는
+// 3프레임이면 끝난다.
+const SETTLE_FRAMES = 3;
+const SETTLE_FRAME_MS = 34;
+const SETTLE_TIMEOUT_MS = 1200;
+function whenScreenSettled() {
+  return new Promise((resolve) => {
+    const startedAt = performance.now();
+    let previous = startedAt;
+    let calmFrames = 0;
+    const step = (now) => {
+      const painted = !('PerformancePaintTiming' in window) || performance.getEntriesByName('first-contentful-paint').length > 0;
+      calmFrames = painted && now - previous <= SETTLE_FRAME_MS ? calmFrames + 1 : 0;
+      previous = now;
+      if (calmFrames >= SETTLE_FRAMES || now - startedAt > SETTLE_TIMEOUT_MS) resolve();
+      else requestAnimationFrame(step);
+    };
+    requestAnimationFrame(step);
+  });
+}
+
+// 셰이더 컴파일이 끝나기를 메인 스레드를 막지 않고 기다린다. 그냥 그리기 시작하면 첫 프레임이 컴파일이 끝날
+// 때까지 멈춰, 지구본이 펼쳐지는 장면이 통째로 건너뛰어진다.
+function whenProgramsReady(targetRenderer, targetScene, targetCamera) {
+  const timeout = new Promise((resolve) => { window.setTimeout(resolve, PROGRAMS_TIMEOUT_MS); });
+  return Promise.race([targetRenderer.compileAsync(targetScene, targetCamera), timeout]).catch(() => {});
 }
 
 function init() {
@@ -557,17 +691,13 @@ function init() {
   if (!container) return;
   koreaVideoEl = container.querySelector('.hero-globe-video');
 
-  let gl;
   try {
-    const testCanvas = document.createElement('canvas');
-    gl = testCanvas.getContext('webgl2') || testCanvas.getContext('webgl');
+    renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' });
   } catch (error) {
-    gl = null;
-  }
-  if (!gl) {
     document.documentElement.classList.remove('has-webgl');
     return; // WebGL 미지원: 기존 평면 폴백을 그대로 둔다
   }
+  renderer.debug.checkShaderErrors = false; // 켜 두면 셰이더마다 GPU의 답을 기다리느라 첫 프레임이 멈춘다
 
   const size = container.clientWidth || 640;
 
@@ -575,7 +705,6 @@ function init() {
   camera = new THREE.PerspectiveCamera(CAMERA_FOV_DEG, 1, 0.1, 100);
   camera.position.set(0, 0, CAMERA_Z_DEFAULT);
 
-  renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true, powerPreference: 'low-power' });
   renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   renderer.setSize(size, size);
   renderer.domElement.className = 'hero-globe-canvas';
@@ -599,7 +728,7 @@ function init() {
   if (skipIntro) {
     flagsActive = false;
     currentTextureFade = 1.0;
-    textureFadeStart = performance.now();
+    textureFadeStart = introClock;
     idleSpin = true;
     spinResumed = true;
     spinRampStart = null;
@@ -607,35 +736,11 @@ function init() {
     camera.position.z = CAMERA_Z_DEFAULT;
   }
 
-  const geometry = new THREE.SphereGeometry(1, 64, 64);
-  // 인트로 도면이 보이는 동안 올라가는 텍스처라, 디코딩을 백그라운드에서 끝낸 뒤 넘겨받는다
-  const dayTexture = loadDecodedTexture(
-    DAY_TEXTURE_URL,
-    () => {
-      dayTextureLoaded = true;
-      if (shouldSkipIntro()) {
-        globeReveal.value = 1.0;
-        currentTextureFade = 1.0;
-      }
-      maybeUpgradeGlobeTextures();
-    },
-    (error) => console.warn('[hero-globe-3d] 지구(주간) 텍스처 로드 실패, 평면 폴백을 유지합니다', error)
-  );
-  const nightTexture = loadDecodedTexture(
-    NIGHT_TEXTURE_URL,
-    () => {
-      nightTextureLoaded = true;
-      maybeUpgradeGlobeTextures();
-    },
-    (error) => console.warn('[hero-globe-3d] 지구(야간) 텍스처 로드 실패, 야경 표현 없이 진행합니다', error)
-  );
-  activeNightTexture = nightTexture;
-  if ('colorSpace' in dayTexture) dayTexture.colorSpace = THREE.SRGBColorSpace;
-  if ('colorSpace' in nightTexture) nightTexture.colorSpace = THREE.SRGBColorSpace;
-  // 구체 가장자리처럼 비스듬히 보이는 면과 확대했을 때 텍스처가 뭉개지지 않도록 비등방성 필터링을 최대로
-  const maxAnisotropy = renderer.capabilities.getMaxAnisotropy();
-  dayTexture.anisotropy = maxAnisotropy;
-  nightTexture.anisotropy = maxAnisotropy;
+  const geometry = flipTextureCoords(new THREE.SphereGeometry(1, 64, 64));
+  loadGlobeTextures();
+  // 휴대폰에서 다른 앱에 오래 다녀오면 브라우저가 GPU 메모리를 비우기도 한다. 지구 텍스처는 원본을 남겨 두지
+  // 않으므로 다시 올린다(나머지는 three.js가 되살린다)
+  renderer.domElement.addEventListener('webglcontextrestored', loadGlobeTextures);
 
   // 인트로 도면: 처음부터 다 그려진 흰 점선 위도·경도 격자(Graticule). 구 자체는 칠하지 않고
   // (투명한 구의 흰 윤곽선은 CSS ::before), 위성 텍스처가 모두 입혀지면 .is-textured로 원래 음영을 되살린다.
@@ -649,17 +754,15 @@ function init() {
     spinGroup.add(graticuleMesh);
     graticuleLabels = createGraticuleLabels();
     spinGroup.add(graticuleLabels);
-    gridFormationStart = performance.now();
   } else {
     graticuleMesh.visible = false;
   }
-  growGlobe(!skipIntro);
 
   // 낮/밤 텍스처를 실시간 태양 방향(worldNormal·sunDirection)에 따라 섞는 커스텀
   // 셰이더. MeshBasicMaterial(무광원)을 베이스로 onBeforeCompile로 map_fragment
   // 단계만 가로채, 기존 색공간/톤매핑 파이프라인은 그대로 유지한다.
   globeMaterial = new THREE.MeshBasicMaterial({
-    map: dayTexture,
+    map: new THREE.Texture(), // 셰이더를 먼저 컴파일해 두기 위한 빈자리 — 주간 텍스처가 다 올라가면 바꿔 끼운다
     transparent: true,
     opacity: 1.0, // 보이는 정도는 셰이더의 uReveal(globeReveal)이 위도별로 정한다(재방문 시에는 처음부터 1)
     depthWrite: true,
@@ -737,14 +840,23 @@ function init() {
 
   setupFlags();
   setupCardOrbit();
-  setupMoon();
+  // 지구본을 펼치기 전에 셰이더 준비와 첫 그리기(버퍼·글자판 올리기)를 끝낸다. 그동안 지구본은 보이지 않을 만큼 옅게 숨어 있다.
+  const programsReady = whenProgramsReady(renderer, scene, camera);
+  if (!skipIntro) setupMoon(); // 달은 언어 선택 화면에만 나온다
 
   window.addEventListener('resize', onResize);
   onResize();
 
   ready = true;
-  lastFrameTime = performance.now();
-  requestAnimationFrame(animate);
+  programsReady.then(() => requestAnimationFrame((now) => {
+    lastFrameTime = now;
+    try {
+      animate(now);
+    } finally { // 첫 그리기에 문제가 있어도 지구본과 국기는 반드시 나온다
+      if (skipIntro || prefersReducedMotion()) growGlobe(!skipIntro);
+      else whenScreenSettled().then(() => growGlobe(true));
+    }
+  }));
 
   if (pendingMove) {
     const { lang, place, userSelected } = pendingMove;
@@ -778,14 +890,16 @@ function setupFlags() {
     return;
   }
 
-  // 초기 위도·경도 뼈대 형성 중에는 국기/언어 아이콘을 숨겨두고, 텍스처와 함께 동경 국가부터 순차 페이드인
-  flagsLayer.style.opacity = '0';
+  // 초기 위도·경도 뼈대 형성 중에는 국기/언어 아이콘을 숨겨두고, 텍스처와 함께 동경 국가부터 순차 페이드인.
+  // 지구본이 커지기 전까지는 눈에 보이지 않을 만큼 옅게(0.001) 그려 둔다 — 처음 그리는 부담(0.2초 가까운 멈춤)을
+  // 첫 국기가 튀어나오는 순간이 아니라 아무것도 움직이지 않을 때 치르기 위해서다.
+  flagsLayer.style.opacity = '0.001';
   flagsLayer.style.pointerEvents = 'none';
   flagsLayer.querySelectorAll('.hero-globe-flag').forEach((el) => {
-    el.style.opacity = '0';
     const placeKey = el.dataset.place;
     const capital = HERO_GLOBE_PLACES[placeKey];
     if (!capital) return;
+    el.style.left = el.style.top = '0'; // 위치는 updateFlags()가 transform으로만 정한다
     flagEntries.push({
       el,
       placeKey,
@@ -805,38 +919,38 @@ function setupFlags() {
 
   // CSS 기본값(원 둘레에 고르게 놓인 정적 배치, 평면 폴백용) 대신 JS가 매 프레임 위치를 정한다
   flagsLayer.classList.add('is-projected');
-  setupDrag(flagsLayer, { isEnabled: () => flagsActive && currentTextureFade >= 1.0, allowZoom: true });
+  setupDrag(flagsLayer, { isEnabled: () => flagsActive && (currentTextureFade >= 1.0 || flagsUnlocked), allowZoom: true });
 }
 
-// 각 수도의 구체 표면 좌표를 현재 회전 상태의 world 좌표 → 카메라 화면 좌표(%)로
+// 값이 바뀔 때만 써서 스타일 재계산을 줄인다
+function setStyle(el, name, value) {
+  if (el.style[name] !== value) el.style[name] = value;
+}
+
+// 각 수도의 구체 표면 좌표를 현재 회전 상태의 world 좌표 → 카메라 화면 좌표(px)로
 // 투영해 국기를 그 자리에 둔다. 캔버스와 국기 레이어는 같은 정사각형 영역을 덮으므로
-// NDC(-1~1)를 그대로 퍼센트로 바꾸면 된다.
+// NDC(-1~1)를 0~1로 바꾼 뒤 지구본 지름(globeSize)을 곱하면 된다.
 // 텍스처 로드가 완료되면 동경(극동) 국가부터 서쪽으로 순차적으로 팝업 등장한다.
 function updateFlags() {
   if (!flagsActive || !flagEntries.length) return;
 
   // 국기는 위성 텍스처가 눈으로 보기에 다 입혀지는 순간(FLAGS_START_COAT) 바로 하나씩 나타나기 시작한다.
   // (입히기는 끝으로 갈수록 느려지는 곡선이라, 수치상 완료를 기다리면 다 입혀진 뒤에도 한참 비어 보인다)
-  const now = performance.now();
   const reducedMotion = prefersReducedMotion();
-  if (flagsStartTime === null && textureFadeStart !== null && currentTextureFade >= FLAGS_START_COAT) {
-    flagsStartTime = now;
+  if (flagsStartTime === null && (flagsUnlocked || (textureFadeStart !== null && currentTextureFade >= FLAGS_START_COAT))) {
+    flagsStartTime = introClock;
   }
   const flagsReady = flagsStartTime !== null;
-  const elapsedSinceFlagsStart = flagsReady ? now - flagsStartTime : 0;
-
-  if (flagsLayer) {
-    flagsLayer.style.opacity = flagsReady ? '1' : '0';
-    flagsLayer.style.pointerEvents = flagsReady ? 'auto' : 'none';
+  const elapsedSinceFlagsStart = flagsReady ? introClock - flagsStartTime : 0;
+  // 마지막 국기까지 다 나왔다: 미뤄 둔 일(글꼴 받기 등)을 시작해도 된다고 home.js에 알린다
+  if (flagsReady && !introDoneAnnounced && (reducedMotion || elapsedSinceFlagsStart >= (flagEntries.length - 1) * FLAG_STAGGER_MS + FLAG_APPEAR_MS)) {
+    introDoneAnnounced = true;
+    window.dispatchEvent(new CustomEvent('heroglobe:introdone'));
   }
 
-  if (!flagsReady) {
-    for (const { el } of flagEntries) {
-      el.style.opacity = '0';
-      el.style.pointerEvents = 'none';
-    }
-    return;
-  }
+  if (!flagsReady) return; // 아직 보이지 않게 미리 그려 두기만 한 상태(setupFlags)
+  setStyle(flagsLayer, 'opacity', '1');
+  setStyle(flagsLayer, 'pointerEvents', 'auto');
 
   camera.updateMatrixWorld();
   if (!flagAppearOrderSet) setFlagAppearOrder();
@@ -870,16 +984,17 @@ function updateFlags() {
     }
 
     const finalOpacity = visibility * itemAlpha;
-    el.style.left = `${(flagWorld.x + 1) * 50}%`;
-    el.style.top = `${(1 - flagWorld.y) * 50}%`;
-    el.style.opacity = finalOpacity.toFixed(3);
+    setStyle(el, 'opacity', finalOpacity.toFixed(3));
 
     // 등장 시 0.5 -> 1.04 -> 1.0 탄력적 팝업 스케일
     const popScale = 0.5 + 0.5 * itemPop;
     const scaleFactor = (0.72 + 0.28 * visibility) * popScale;
-    el.style.setProperty('--flag-scale', scaleFactor.toFixed(3));
-    el.style.zIndex = String(Math.round(visibility * 100)); // 앞쪽(정면에 가까운) 국기가 위로
-    el.style.pointerEvents = itemAlpha > 0.7 && visibility >= 0.25 ? '' : 'none';
+    // 위치와 크기는 transform 하나로만 바꾼다. 지구본 원이 커져도(frameScale) 국기는 원래 크기를 유지한다
+    const x = (flagWorld.x + 1) / 2 * globeSize;
+    const y = (1 - flagWorld.y) / 2 * globeSize;
+    el.style.transform = `translate3d(${x.toFixed(2)}px, ${y.toFixed(2)}px, 0) translate(-50%, -100%) scale(${(scaleFactor / frameScale).toFixed(4)})`;
+    setStyle(el, 'zIndex', String(Math.round(visibility * 20) * 5)); // 앞쪽(정면에 가까운) 국기가 위로
+    setStyle(el, 'pointerEvents', itemAlpha > 0.7 && visibility >= 0.25 ? '' : 'none');
     el.classList.toggle('is-behind', visibility < 0.25);
   }
 }
@@ -1429,6 +1544,7 @@ function setupMoon() {
     moonRenderer = null; // 두 번째 WebGL 컨텍스트를 못 만들면 달 없이 진행한다
     return;
   }
+  moonRenderer.debug.checkShaderErrors = false;
   moonRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
   moonEl = moonRenderer.domElement;
   moonEl.className = 'hero-moon';
@@ -1440,15 +1556,7 @@ function setupMoon() {
   moonCamera = new THREE.PerspectiveCamera(20, 1, 0.1, 20);
   moonCamera.position.set(0, 0, 6);
 
-  const moonTexture = new THREE.TextureLoader().load(
-    MOON_TEXTURE_URL,
-    undefined,
-    undefined,
-    (error) => console.warn('[hero-globe-3d] 달 텍스처 로드 실패', error)
-  );
-  if ('colorSpace' in moonTexture) moonTexture.colorSpace = THREE.SRGBColorSpace;
-  moonTexture.anisotropy = moonRenderer.capabilities.getMaxAnisotropy();
-  moonMesh = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 48), new THREE.MeshLambertMaterial({ map: moonTexture }));
+  moonMesh = new THREE.Mesh(flipTextureCoords(new THREE.SphereGeometry(1, 48, 48)), new THREE.MeshLambertMaterial({ map: new THREE.Texture() }));
   moonScene.add(moonMesh);
 
   // 태양빛(물리 기반 조명이라 π배여야 텍스처 본래 밝기가 된다) + 밤쪽이 완전히 검지 않도록 옅은 지구반사광
@@ -1457,6 +1565,33 @@ function setupMoon() {
   moonScene.add(new THREE.AmbientLight(0xb8c8ff, 0.35));
 
   resizeMoon();
+
+  // 달이 처음 보이는 순간은 국기가 나오기 시작하는 때라, 셰이더와 텍스처를 그 전에 준비해 한 번 그려 둔다
+  // (지구본이 커지는 중이면 다 커진 뒤에)
+  Promise.all([whenProgramsReady(moonRenderer, moonScene, moonCamera), loadMoonTexture()]).then(async ([, texture]) => {
+    if (container.classList.contains('is-grown')) await whenGrown;
+    moonRenderer.initTexture(texture);
+    moonMesh.material.map = texture;
+    moonRenderer.render(moonScene, moonCamera);
+    moonReady = true;
+  }).catch((error) => console.warn('[hero-globe-3d] 달 텍스처 로드 실패', error));
+}
+
+function loadMoonTexture() {
+  return fetchBlob(MOON_TEXTURE_URL, 'low')
+    .then((blob) => (canStreamTextures ? createImageBitmap(blob, { premultiplyAlpha: 'none', colorSpaceConversion: 'none' }) : Promise.reject()).catch(() => {
+      const img = new Image();
+      img.src = URL.createObjectURL(blob);
+      return img.decode().then(() => img);
+    }))
+    .then((source) => {
+      const texture = new THREE.Texture(source);
+      texture.colorSpace = THREE.SRGBColorSpace;
+      texture.anisotropy = moonRenderer.capabilities.getMaxAnisotropy();
+      texture.flipY = false; // ImageBitmap은 올릴 때 뒤집히지 않으므로 구의 텍스처 좌표를 뒤집어 둔다
+      texture.needsUpdate = true;
+      return texture;
+    });
 }
 
 function resizeMoon() {
@@ -1469,7 +1604,7 @@ function resizeMoon() {
 // 확대하면 서서히 사라지고, 완전히 사라진 뒤에는 그리지 않는다.
 function updateMoon(now, delta) {
   if (!moonRenderer) return;
-  const wantVisible = flagsActive && zoomMag < 1.03 && currentTextureFade >= 1;
+  const wantVisible = moonReady && flagsActive && zoomMag < 1.03 && currentTextureFade >= 1;
   const step = Math.min(delta, 100) / MOON_FADE_MS;
   moonOpacity = THREE.MathUtils.clamp(moonOpacity + (wantVisible ? step : -step), 0, 1);
   if (moonOpacity === 0) {
@@ -1481,7 +1616,6 @@ function updateMoon(now, delta) {
   // 궤도 위치: 궤도면에서 (a·cosθ, b·sinθ)를 화면에서 기울기만큼 돌린다. sinθ > 0인 아래쪽
   // 절반이 보는 사람 쪽(지구본 앞)이다.
   const theta = prefersReducedMotion() ? 0.45 : (now / MOON_PERIOD_MS) * Math.PI * 2;
-  const globeSize = container.clientWidth || 640;
   const a = globeSize * MOON_ORBIT_RATIO;
   const b = a * MOON_ORBIT_FLATTEN;
   const ox = a * Math.cos(theta);
@@ -1641,43 +1775,37 @@ function formatLonLabel(lon) {
   return lon === 0 || Math.abs(lon) === 180 ? `${Math.abs(lon)}°` : `${Math.abs(lon)}°${lon > 0 ? 'E' : 'W'}`;
 }
 
-// 흰 글씨를 캔버스에 그려 텍스처로 쓰는 작은 글자판. 폭은 글자 길이에 맞춘다.
-function createGraticuleLabelMesh(text) {
+// 각도 표기에 쓰는 글자들을 한 장의 캔버스에 모아 그린다. 글자판마다 캔버스·텍스처를 따로 두면(204장) 첫
+// 프레임에 한꺼번에 올리고 매 프레임 204번 그리느라 지구본이 펼쳐지는 순간이 끊긴다.
+function createLabelAtlas(texts) {
+  const padding = 6;  // 글자 좌우 여백
+  const height = 52;  // 글자판 높이
+  const gutter = 8;   // 밉맵에서 옆 글자가 번져 들어오지 않도록 두는 간격
   const canvas = document.createElement('canvas');
   const ctx = canvas.getContext('2d');
-  const padding = 6;
-  const height = 52;
   ctx.font = GRATICULE_LABEL_FONT;
-  const width = Math.ceil(ctx.measureText(text).width) + padding * 2;
-  canvas.width = width;
-  canvas.height = height;
+  const cells = new Map();
+  let x = gutter;
+  let y = gutter;
+  texts.forEach((text) => {
+    const width = Math.ceil(ctx.measureText(text).width) + padding * 2;
+    if (x + width + gutter > 1024) { x = gutter; y += height + gutter; }
+    cells.set(text, { x, y, width, height });
+    x += width + gutter;
+  });
+  canvas.width = 1024;
+  canvas.height = THREE.MathUtils.ceilPowerOfTwo(y + height + gutter);
   ctx.font = GRATICULE_LABEL_FONT; // 캔버스 크기를 바꾸면 그리기 설정이 초기화되므로 다시 지정
   ctx.fillStyle = '#ffffff';
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, width / 2, height / 2 + 1);
+  cells.forEach((cell, text) => ctx.fillText(text, cell.x + cell.width / 2, cell.y + height / 2 + 1));
 
   const texture = new THREE.CanvasTexture(canvas);
-  if ('colorSpace' in texture) texture.colorSpace = THREE.SRGBColorSpace;
+  texture.colorSpace = THREE.SRGBColorSpace;
   texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
-  const planeHeight = GRATICULE_LABEL_HEIGHT;
-  const planeWidth = planeHeight * (width / height);
-  const mesh = new THREE.Mesh(
-    new THREE.PlaneGeometry(planeWidth, planeHeight),
-    new THREE.MeshBasicMaterial({ map: texture, transparent: true, opacity: 0, depthWrite: false })
-  );
-  mesh.userData.halfWidth = planeWidth / 2;
-  return mesh;
-}
-
-// 글자판을 구 표면 (lat, lon)에 접하게 놓는다: 판의 +Z는 바깥(법선), +Y는 북쪽, +X는 동쪽
-function placeOnSphere(mesh, lat, lon, radius) {
-  const normal = latLonToLocalPosition(lat, lon, 1).normalize();
-  const east = new THREE.Vector3(0, 1, 0).cross(normal).normalize();
-  const north = new THREE.Vector3().crossVectors(normal, east);
-  mesh.quaternion.setFromRotationMatrix(new THREE.Matrix4().makeBasis(east, north, normal));
-  mesh.position.copy(normal).multiplyScalar(radius);
-  mesh.userData.normal = normal;
+  texture.flipY = false;
+  return { texture, cells, width: canvas.width, height: canvas.height };
 }
 
 // 인트로 도면의 위도·경도 각도 표기 — 도면의 치수처럼 작은 흰 글씨를 구 표면에 인쇄한 듯 붙여 지구본과 함께 돈다.
@@ -1687,31 +1815,95 @@ function placeOnSphere(mesh, lat, lon, radius) {
 // - 위도: 60°S~60°N을 15°마다 — 30°마다 고른 모든 경선의 서쪽(왼쪽) 옆
 //   (같은 경선의 경도 표기와 좌우로 나뉘어 "30°N | 30°E"처럼 겹치지 않는다)
 function createGraticuleLabels() {
-  const group = new THREE.Group();
   const radius = 1.004;
   const gap = 0.012; // 선과 글자 사이 여백(라디안)
   const liftDeg = THREE.MathUtils.radToDeg(GRATICULE_LABEL_HEIGHT / 2 + gap);
 
-  // side: +1이면 경선의 동쪽, -1이면 서쪽에 글자 폭만큼 비켜 놓는다. 고위도일수록 경도 1°의 길이가
-  // cos(위도)만큼 짧아지므로 그만큼 더 비킨다.
-  const addLabel = (text, lat, lon, side) => {
-    const mesh = createGraticuleLabelMesh(text);
-    const labelLat = lat + liftDeg;
-    const shiftDeg = THREE.MathUtils.radToDeg((mesh.userData.halfWidth + gap) / Math.cos(THREE.MathUtils.degToRad(labelLat)));
-    placeOnSphere(mesh, labelLat, lon + side * shiftDeg, radius);
-    group.add(mesh);
-  };
-
+  // side: +1이면 경선의 동쪽, -1이면 서쪽에 글자 폭만큼 비켜 놓는다
+  const labels = [];
   [0, 30, -30].forEach((lat) => {
-    for (let lon = -165; lon <= 180; lon += 15) addLabel(formatLonLabel(lon), lat, lon, 1);
+    for (let lon = -165; lon <= 180; lon += 15) labels.push({ text: formatLonLabel(lon), lat, lon, side: 1 });
   });
   [60, -60].forEach((lat) => {
-    for (let lon = -150; lon <= 180; lon += 30) addLabel(formatLonLabel(lon), lat, lon, 1);
+    for (let lon = -150; lon <= 180; lon += 30) labels.push({ text: formatLonLabel(lon), lat, lon, side: 1 });
   });
   for (let lon = -150; lon <= 180; lon += 30) {
-    for (let lat = -60; lat <= 60; lat += 15) addLabel(formatLatLabel(lat), lat, lon, -1);
+    for (let lat = -60; lat <= 60; lat += 15) labels.push({ text: formatLatLabel(lat), lat, lon, side: -1 });
   }
-  return group;
+
+  const atlas = createLabelAtlas(new Set(labels.map((label) => label.text)));
+  const position = [];
+  const uv = [];
+  const labelNormal = [];
+  const index = [];
+  const east = new THREE.Vector3();
+  const north = new THREE.Vector3();
+  const corner = new THREE.Vector3();
+  labels.forEach(({ text, lat, lon, side }, i) => {
+    const cell = atlas.cells.get(text);
+    const halfHeight = GRATICULE_LABEL_HEIGHT / 2;
+    const halfWidth = halfHeight * (cell.width / cell.height);
+    // 고위도일수록 경도 1°의 길이가 cos(위도)만큼 짧아지므로 그만큼 더 비킨다
+    const labelLat = lat + liftDeg;
+    const shiftDeg = THREE.MathUtils.radToDeg((halfWidth + gap) / Math.cos(THREE.MathUtils.degToRad(labelLat)));
+    // 글자판을 구 표면에 접하게 놓는다: 판의 바깥쪽이 법선, 위가 북쪽, 오른쪽이 동쪽
+    const normal = latLonToLocalPosition(labelLat, lon + side * shiftDeg, 1).normalize();
+    east.set(0, 1, 0).cross(normal).normalize();
+    north.crossVectors(normal, east);
+    [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([sx, sy]) => {
+      corner.copy(normal).multiplyScalar(radius).addScaledVector(east, sx * halfWidth).addScaledVector(north, sy * halfHeight);
+      position.push(corner.x, corner.y, corner.z);
+      uv.push((cell.x + (sx + 1) / 2 * cell.width) / atlas.width, (cell.y + (1 - sy) / 2 * cell.height) / atlas.height);
+      labelNormal.push(normal.x, normal.y, normal.z);
+    });
+    index.push(i * 4, i * 4 + 1, i * 4 + 2, i * 4, i * 4 + 2, i * 4 + 3);
+  });
+
+  const geometry = new THREE.BufferGeometry();
+  geometry.setAttribute('position', new THREE.Float32BufferAttribute(position, 3));
+  geometry.setAttribute('uv', new THREE.Float32BufferAttribute(uv, 2));
+  geometry.setAttribute('aLabelNormal', new THREE.Float32BufferAttribute(labelNormal, 3));
+  geometry.setIndex(index);
+  const material = new THREE.ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    uniforms: {
+      uMap: { value: atlas.texture },
+      uOpacity: { value: 0 },
+      uToCam: { value: new THREE.Vector3() },     // 구 중심 → 카메라 방향(글자판과 같은 로컬 좌표)
+      uNorthEast: { value: new THREE.Vector3() }, // 텍스처가 입혀지기 시작하는 쪽(로컬 좌표)
+      uRevealFront: { value: 1 }
+    },
+    vertexShader: `
+      attribute vec3 aLabelNormal;
+      uniform vec3 uToCam;
+      uniform vec3 uNorthEast;
+      uniform float uRevealFront;
+      varying vec2 vLabelUv;
+      varying float vLabelAlpha;
+      void main() {
+        float facing = smoothstep(0.35, 0.6, dot(aLabelNormal, uToCam));
+        float coated = smoothstep(uRevealFront, uRevealFront + float(${REVEAL_EDGE}), dot(aLabelNormal, uNorthEast));
+        vLabelAlpha = 0.85 * facing * (1.0 - coated);
+        vLabelUv = uv;
+        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+      }
+    `,
+    fragmentShader: `
+      uniform sampler2D uMap;
+      uniform float uOpacity;
+      varying vec2 vLabelUv;
+      varying float vLabelAlpha;
+      void main() {
+        vec4 texel = texture2D(uMap, vLabelUv);
+        gl_FragColor = vec4(texel.rgb, texel.a * vLabelAlpha * uOpacity);
+        #include <colorspace_fragment>
+      }
+    `
+  });
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.renderOrder = 1; // 구 표면보다 앞에 있으므로 지구본을 그린 다음에 그린다
+  return mesh;
 }
 
 // 각도 표기의 투명도: 도면 선과 함께 떠오르고, 뒤쪽 반구나 가장자리 가까이(비스듬히 눌려 보이는 곳)에서는
@@ -1721,7 +1913,7 @@ const labelCenter = new THREE.Vector3();
 const labelToCam = new THREE.Vector3();
 const labelFront = new THREE.Vector3();
 const labelNorthEast = new THREE.Vector3();
-const labelNormal = new THREE.Vector3();
+const labelInverse = new THREE.Matrix4();
 function updateGraticuleLabels(baseOpacity) {
   if (!graticuleLabels || !graticuleLabels.visible) return;
   const matrix = graticuleLabels.matrixWorld;
@@ -1730,22 +1922,22 @@ function updateGraticuleLabels(baseOpacity) {
   labelToCam.copy(camera.position).sub(labelCenter).normalize();
   labelFront.copy(labelToCam).addScaledVector(labelAxis, -labelToCam.dot(labelAxis)).normalize();
   labelNorthEast.crossVectors(labelAxis, labelFront).add(labelAxis).normalize(); // 동쪽 + 북쪽
-  const revealFront = THREE.MathUtils.lerp(1, -1 - REVEAL_EDGE, globeReveal.value);
-
-  graticuleLabels.children.forEach((mesh) => {
-    labelNormal.copy(mesh.userData.normal).transformDirection(matrix);
-    const facing = THREE.MathUtils.smoothstep(labelNormal.dot(labelToCam), 0.35, 0.6);
-    const coated = THREE.MathUtils.smoothstep(labelNormal.dot(labelNorthEast), revealFront, revealFront + REVEAL_EDGE);
-    mesh.material.opacity = baseOpacity * 0.85 * facing * (1 - coated);
-  });
+  // 방향을 글자판의 로컬 좌표로 바꿔 넘기고, 글자판마다의 투명도는 셰이더가 계산한다
+  labelInverse.copy(matrix).invert();
+  const uniforms = graticuleLabels.material.uniforms;
+  uniforms.uToCam.value.copy(labelToCam).transformDirection(labelInverse);
+  uniforms.uNorthEast.value.copy(labelNorthEast).transformDirection(labelInverse);
+  uniforms.uRevealFront.value = THREE.MathUtils.lerp(1, -1 - REVEAL_EDGE, globeReveal.value);
+  uniforms.uOpacity.value = baseOpacity;
 }
 
-// 인트로 갱신 루프: 다 그려진 흰 점선 도면(과 각도 표기)이 떠오르고(GRID_MIN_SOLO_MS 동안 도면만), 그 위로
+// 인트로 갱신 루프: 다 그려진 흰 점선 도면(과 각도 표기)이 펼쳐지고, 다 펼쳐지면 그 위로
 // 위성 텍스처가 북동쪽부터 남서쪽으로 대각선을 그리며 차례로 입혀진다(TEXTURE_FADE_MS)
 function updateGraticuleAndTextures(now) {
   if (!graticuleMesh || !globeMaterial) return;
 
-  if (shouldSkipIntro() || (!flagsActive && currentTextureFade >= 1.0)) {
+  // (첫 방문에 주간 텍스처가 없으면 착지한 뒤에도 격자를 남겨 두고, 뒤늦게 받으면 아래에서 입힌다)
+  if (!graticuleMesh.parent || (dayTextureLoaded && (shouldSkipIntro() || (!flagsActive && currentTextureFade >= 1.0)))) {
     // 홈 복귀/재방문: 도면 단계를 완전히 빼고 바로 월드맵 이미지 즉시 표시
     graticuleMesh.material.uniforms.uOpacity.value = 0.0;
     if (graticuleMesh.visible) graticuleMesh.visible = false;
@@ -1759,10 +1951,10 @@ function updateGraticuleAndTextures(now) {
   }
 
   const reducedMotion = prefersReducedMotion();
-  const introElapsed = now - gridFormationStart;
   const isLanded = !flagsActive || currentPlace !== null || (camera && camera.position.z < CAMERA_Z_DEFAULT - 0.2);
 
-  if (dayTextureLoaded && (introElapsed >= GRID_MIN_SOLO_MS || reducedMotion)) {
+  if (globeGrown && globeGrownClock === null) globeGrownClock = now;
+  if (dayTextureLoaded && globeGrown && (nightTextureSettled || textureFadeStart !== null || now - globeGrownClock > NIGHT_TEXTURE_WAIT_MS)) {
     if (textureFadeStart === null) textureFadeStart = now;
     const fadeT = reducedMotion ? 1.0 : Math.min(1.0, (now - textureFadeStart) / TEXTURE_FADE_MS);
     // 초반 dead-zone 없이 시작부터 부드럽게 움직이고 끝에서 사뿐히 멈추는 사인 곡선
@@ -1788,9 +1980,13 @@ function updateGraticuleAndTextures(now) {
       0.1
     );
   } else {
-    // 도면 단계(텍스처 로딩 중이거나 GRID_MIN_SOLO_MS 전): 흰 점선만 떠오르고 국기/언어 아이콘은 숨김
+    // 도면 단계(펼쳐지는 중이거나 텍스처 로딩 중): 흰 점선만 보이고 국기/언어 아이콘은 숨김. 텍스처를 너무 오래
+    // 못 받으면 국기부터 띄워 언어를 고를 수 있게 하고(뒤늦게 받으면 그때 입힌다), 텍스처 없이 착지하면 어두운
+    // 바탕을 깔아 격자가 보이게 둔다.
     currentTextureFade = 0;
-    const targetGridOpacity = isLanded ? 0.0 : GRATICULE_OPACITY;
+    if (globeGrownClock !== null && now - globeGrownClock > TEXTURE_GIVE_UP_MS) flagsUnlocked = true;
+    if (isLanded && container) container.classList.add('is-textured');
+    const targetGridOpacity = GRATICULE_OPACITY;
     graticuleMesh.material.uniforms.uOpacity.value = THREE.MathUtils.lerp(
       graticuleMesh.material.uniforms.uOpacity.value,
       targetGridOpacity,
@@ -1802,7 +1998,7 @@ function updateGraticuleAndTextures(now) {
 
 function onResize() {
   if (!container || !renderer) return;
-  const size = container.clientWidth || 640;
+  const size = globeSize = container.clientWidth || 640;
   renderer.setSize(size, size);
   camera.aspect = 1;
   camera.updateProjectionMatrix();
@@ -1818,8 +2014,10 @@ function onResize() {
 
 function animate(now) {
   requestAnimationFrame(animate);
-  const delta = now - lastFrameTime;
+  const delta = Math.max(0, now - lastFrameTime);
   lastFrameTime = now;
+  const step = Math.min(delta, MAX_STEP_MS);
+  introClock += step;
   let cardFlow = 0; // 이번 프레임의 궤도 흐름 — 지구본이 자전하지 않으면 0(카드는 서서히 멈춘다)
   if (idleSpin && !flagHover && !prefersReducedMotion() && spinGroup) {
     let speedFactor = 1;
@@ -1829,11 +2027,11 @@ function animate(now) {
       if (t === 1) spinRampStart = null;
     }
     // 확대한 상태에서는 같은 각속도라도 지도가 훨씬 빨리 지나가 보이므로 그만큼 늦춘다
-    const spinStep = delta * IDLE_SPIN_PER_MS * speedFactor * rotationScaleForZoom();
+    const spinStep = step * IDLE_SPIN_PER_MS * speedFactor * rotationScaleForZoom();
     spinGroup.rotation.y += spinStep;
     // 착지 화면에서는 궤도에 자전과 같은 각속도의 흐름을 둔다. 지구본이 오른쪽으로 돌면 앞쪽 표면이
     // 오른쪽으로 움직이므로, 앞쪽(아래) 궤도의 카드도 오른쪽으로 가도록 궤도각이 줄어드는 방향이다.
-    if (landedDragEnabled && delta > 0) cardFlow = -spinStep / delta;
+    if (landedDragEnabled && step > 0) cardFlow = -spinStep / step;
   }
   cardDrift = cardFlow;
   if (flagsActive && (flingVelocity.yaw || flingVelocity.pitch)) stepFling(delta);
@@ -1841,9 +2039,9 @@ function animate(now) {
   updateCardOrbit(delta);
   scene.updateMatrixWorld(); // 드래그·관성으로 바뀐 회전까지 반영한 뒤 태양 방향·국기 위치를 계산
   updateSunLight(now);
-  updateGraticuleAndTextures(now); // 텍스처 페이드인 수치를 먼저 갱신
+  updateGraticuleAndTextures(introClock); // 텍스처 페이드인 수치를 먼저 갱신
   updateFlags();                   // 갱신된 수치를 기반으로 국기 레이어 동기화
-  processHdTextureSwap(now);       // 한가한 프레임이면 고해상도 텍스처를 하나 교체
+  stepTextureUploads();            // 받아 둔 텍스처를 조금씩 GPU에 올린다
   updateMoon(now, delta);
   if (capitalMarkerRing && !prefersReducedMotion()) {
     const pulse = 1 + 0.35 * (0.5 + 0.5 * Math.sin(now * 0.0035));
@@ -2006,8 +2204,20 @@ function moveToLanguage(lang, place, userSelected = true) {
 
 window.HeroGlobe3D = { moveToLanguage };
 
+// 첫 화면(우주 배경)이 표시된 다음에 지구본을 준비한다. 먼저 하면 GPU를 기다리느라 첫 화면까지 늦어진다
+function initAfterFirstPaint() {
+  let started = false;
+  const start = () => {
+    if (started) return;
+    started = true;
+    init();
+  };
+  requestAnimationFrame(() => setTimeout(start));
+  setTimeout(start, 500); // 보이지 않는 탭에서는 requestAnimationFrame이 돌지 않는다
+}
+
 if (document.readyState === 'loading') {
-  document.addEventListener('DOMContentLoaded', init);
+  document.addEventListener('DOMContentLoaded', initAfterFirstPaint);
 } else {
-  init();
+  initAfterFirstPaint();
 }

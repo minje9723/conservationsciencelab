@@ -362,13 +362,42 @@ function setHomeLockedUntilLanguage(locked) {
   targets.forEach(el => { if (el) el.inert = locked; });
 }
 
+// 첫 화면 아래 구역은 인트로 동안 배치를 미뤄 둔다(styles/hero-globe.css). 착지하는 순간에 함께 펼치면 제목·카드가
+// 나타나는 장면이 끊기므로, 그 연출이 끝난 뒤 하나씩 펼친다. 그 전에 스크롤하면 남은 구역을 바로 모두 펼친다.
+const HOME_OPEN_DELAY_MS = 1600;
+const HOME_OPEN_STAGGER_MS = 200;
+function openBelowHeroAfterLanding() {
+  const root = document.documentElement;
+  const held = [...document.querySelectorAll('main > section:not(.hero-section), footer')];
+  const events = ['wheel', 'touchmove', 'keydown', 'scroll', 'pointerdown'];
+  const openAll = () => {
+    window.clearTimeout(timer);
+    events.forEach((type) => window.removeEventListener(type, openAll));
+    root.classList.remove('is-home-opening');
+  };
+  const openNext = () => {
+    const section = held.shift();
+    if (!section) {
+      openAll();
+      return;
+    }
+    section.classList.add('is-open');
+    timer = window.setTimeout(openNext, HOME_OPEN_STAGGER_MS);
+  };
+  root.classList.add('is-home-opening');
+  let timer = window.setTimeout(openNext, HOME_OPEN_DELAY_MS);
+  events.forEach((type) => window.addEventListener(type, openAll, { passive: true }));
+}
+
 function markHeroLanded() {
   const root = document.documentElement;
   root.classList.remove('hero-traveling');
+  if (!isHeroLanded()) openBelowHeroAfterLanding(); // 처음 착지할 때만(다른 언어로 바꿀 때는 이미 펼쳐져 있다)
   root.classList.add('hero-landed');
   setHomeLockedUntilLanguage(false);
   // 이 탭에서는 언어를 골랐으니, 로고를 누르지 않는 한 다음부터는 바로 착지 화면으로 연다
   try {
+    if (sessionStorage.getItem('hero-intro-requested') === '1') return; // 로고를 눌러 다시 여는 중이면 그 표시를 지우지 않는다
     sessionStorage.setItem('hero-intro-done', '1');
     sessionStorage.removeItem('hero-intro-requested');
     if (heroGlobeCurrentPlace) sessionStorage.setItem('hero-globe-place', heroGlobeCurrentPlace);
@@ -379,11 +408,64 @@ function markHeroLanded() {
 
 window.addEventListener('heroglobe:landed', markHeroLanded);
 
+// 착지 화면이 쓰는 웹 글꼴: 굵기, 이름, fonts/ 안의 파일. 작은 영문·숫자 글꼴 먼저, 한글은 먼저 보이는 굵기부터
+const HOME_FONTS = [
+  [400, 'Bebas Neue', 'BebasNeue-Regular'],
+  [400, 'Libre Bodoni', 'Libre_Bodoni/static/LibreBodoni-Regular'],
+  [700, 'Libre Bodoni', 'Libre_Bodoni/static/LibreBodoni-Bold'],
+  [600, 'Libre Bodoni', 'Libre_Bodoni/static/LibreBodoni-SemiBold'],
+  [700, 'Apple SD Gothic Neo', 'AppleSDGothicNeoB'],
+  [300, 'Apple SD Gothic Neo', 'AppleSDGothicNeoL'],
+  [800, 'Apple SD Gothic Neo', 'AppleSDGothicNeoEB'],
+  [600, 'Apple SD Gothic Neo', 'AppleSDGothicNeoSB'],
+  [500, 'Apple SD Gothic Neo', 'AppleSDGothicNeoM'],
+  [400, 'Apple SD Gothic Neo', 'AppleSDGothicNeoR']
+];
+const isWideHome = window.matchMedia('(min-width: 960px)').matches;
+if (isWideHome) HOME_FONTS.push([900, 'Apple SD Gothic Neo', 'AppleSDGothicNeoH']); // 900은 넓은 화면에서만 쓴다
+
+// 앞의 것이 끝나면 다음 것을 한다(실패한 것은 건너뛴다)
+function runInOrder(items, task) {
+  return items.reduce((previous, item) => previous.then(() => task(item)).catch(() => {}), Promise.resolve());
+}
+
+// 국기를 빨리 눌러도 착지 화면이 제 글꼴·사진으로 뜨도록, 지구 사진을 다 받은 다음 그 파일들을 캐시에 내려받아 둔다.
+// 여기서는 파일만 받으므로 인트로 중에 화면을 다시 배치하지 않는다(글꼴을 켜는 일은 아래 preloadHomeFonts()가 한다).
+function prefetchHomeFiles() {
+  const textures = window.heroGlobeTextures;
+  if (!textures || isHeroLanded()) return;
+  const download = (url) => fetch(url, { priority: 'low' }).then((response) => response.blob());
+  Promise.allSettled([textures.day, textures.night])
+    // 글꼴을 켜기 시작했으면(finished) 같은 파일을 또 받지 않고, 다 켤 때까지 기다렸다가 사진으로 넘어간다
+    .then(() => runInOrder(HOME_FONTS, ([, , file]) => preloadHomeFonts.finished || download(`fonts/${file}.ttf`)))
+    .then(() => {
+      if (!isWideHome) return;
+      const pictures = [...document.querySelectorAll('.project-column-background, .achievement-column-background')]
+        .map((el) => (/url\(["']?([^"')]+)/.exec(el.style.backgroundImage) || [])[1]).filter(Boolean);
+      runInOrder(pictures, download);
+    });
+}
+prefetchHomeFiles();
+
+// 인트로가 끝난 뒤(또는 국기를 고르는 즉시) 글꼴을 하나씩 켤 준비를 한다.
+function preloadHomeFonts() {
+  if (preloadHomeFonts.started || !document.fonts || !document.fonts.load) return;
+  preloadHomeFonts.started = true;
+  preloadHomeFonts.finished = runInOrder(HOME_FONTS, ([weight, family]) => document.fonts.load(`${weight} 16px "${family}"`, '가'))
+    .then(() => { preloadHomeFonts.done = true; });
+}
+window.addEventListener('heroglobe:introdone', preloadHomeFonts);
+window.addEventListener('load', () => window.setTimeout(preloadHomeFonts, 8000)); // 신호가 오지 않아도(평면 지구본 등) 받아 둔다
+
 function isHeroGlobe3DActive() {
   return !!document.querySelector('.hero-globe.hero-globe-3d-active');
 }
 
 function stepHeroGlobeIdleSpin(surface, lights, now) {
+  if (isHeroGlobe3DActive()) { // 3D 지구본이 뜨면 가려져 보이지 않는 평면 지도는 더 돌리지 않는다
+    heroGlobeIdleFrame = null;
+    return;
+  }
   const delta = now - (stepHeroGlobeIdleSpin.lastTime ?? now);
   stepHeroGlobeIdleSpin.lastTime = now;
   heroGlobeIdlePercent = (heroGlobeIdlePercent + delta * HERO_GLOBE_IDLE_PERCENT_PER_MS) % 200;
@@ -424,6 +506,9 @@ function moveHeroGlobeToLanguage(lang, userSelected = false) {
     // 사용자가 국기나 언어 드롭다운으로 직접 고르기 전까지는 자전 + 국기 화면을 유지한다
     if (!userSelected) return;
     document.documentElement.classList.add('hero-traveling');
+    preloadHomeFonts();
+    // 글꼴을 바꾸면 화면 전체를 다시 배치한다. 착지하는 순간보다 아직 아무것도 움직이지 않는 지금이 눈에 덜 띈다
+    if (preloadHomeFonts.done) document.documentElement.classList.add('has-home-fonts');
   }
 
   // hero-globe-3d.js가 WebGL로 실제 3D 구체를 그리고 있다면 그쪽에도 같은
@@ -657,6 +742,13 @@ function initHeroVideoAnimation() {
   }
 
   function draw(time = 0) {
+    // 언어 선택 화면에서는 불투명한 우주 배경(.hero-space)이 이 캔버스를 완전히 덮으므로 그리지 않는다
+    const root = document.documentElement.classList;
+    if (!reducedMotion && !root.contains('hero-landed') && !root.contains('hero-traveling')) {
+      animationFrame = requestAnimationFrame(draw);
+      return;
+    }
+
     const width = canvas.clientWidth;
     const height = canvas.clientHeight;
     const progress = time * 0.00008;

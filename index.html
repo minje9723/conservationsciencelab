@@ -29,10 +29,9 @@
   <meta name="twitter:image" content="https://csllso.co.kr/assets/CSL Image Logo.png">
 
   <!-- Favicon -->
-  <link rel="icon" type="image/png" sizes="32x32" href="assets/CSL Image Logo.png">
-  <link rel="icon" type="image/png" sizes="16x16" href="assets/CSL Image Logo.png">
-  <link rel="apple-touch-icon" sizes="180x180" href="assets/CSL Image Logo.png">
-  <link rel="shortcut icon" href="assets/CSL Image Logo.png">
+  <link rel="icon" type="image/png" sizes="32x32" href="assets/icon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="assets/icon-192.png">
+  <link rel="apple-touch-icon" sizes="180x180" href="assets/icon-180.png">
 
   <!-- PWA Manifest -->
   <link rel="manifest" href="manifest.json">
@@ -41,7 +40,6 @@
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="default">
   <meta name="apple-mobile-web-app-title" content="CSL">
-  <link rel="apple-touch-icon" href="assets/CSL Image Logo.png">
 
   <!-- Android 최적화 -->
   <meta name="theme-color" content="#1a237e">
@@ -68,14 +66,26 @@
       // HTML lang 속성도 설정
       document.documentElement.lang = savedLang;
 
-      // WebGL 지원 여부 사전 감지 (3D 지구본 초기화 전 2D 평면 월드맵/국기 깜빡임 방지)
-      try {
-        var canvas = document.createElement('canvas');
-        var gl = !!(window.WebGLRenderingContext && (canvas.getContext('webgl2') || canvas.getContext('webgl')));
-        if (gl) {
-          document.documentElement.classList.add('has-webgl');
+      // WebGL 지원 여부 사전 감지 (3D 지구본 초기화 전 2D 평면 월드맵/국기 깜빡임 방지).
+      // 컨텍스트를 실제로 만들어 보면 GPU가 답할 때까지 페이지 전체가 멈추므로 지원하는 브라우저인지만 본다.
+      // 만들 수 없는 기기에서는 hero-globe-3d.js가 이 클래스를 떼어 2D 지구본으로 되돌린다.
+      if ('WebGL2RenderingContext' in window) {
+        document.documentElement.classList.add('has-webgl');
+
+        // 지구 텍스처를 글꼴·사진보다 먼저 요청해 둔다(hero-globe-3d.js가 이 응답을 이어받는다). 지구본이 다
+        // 펼쳐지는 순간 바로 입힐 수 있어야 격자 상태로 기다리지 않는다.
+        if (window.fetch && window.Promise) {
+          var requestTexture = function(kind) {
+            var blob = fetch('assets/earth-' + kind + '-5k.webp', { priority: 'high' }).then(function(response) {
+              if (!response.ok) throw new Error(response.status);
+              return response.blob();
+            });
+            blob.catch(function() {}); // 실패는 이어받는 쪽에서 처리한다
+            return blob;
+          };
+          window.heroGlobeTextures = { day: requestTexture('day'), night: requestTexture('night') };
         }
-      } catch (e) {}
+      }
 
       // WebGL은 지원하나 네트워크 장애 등으로 hero-globe-3d.js 로드 실패 시 2D 폴백 자동 복구
       window.addEventListener('load', function() {
@@ -105,6 +115,10 @@
         document.documentElement.classList.add('hero-landed');
       } else {
         document.documentElement.classList.remove('hero-landed');
+        // 검색 로봇은 국기를 누르지 않으므로, 인트로 동안 미뤄 두는 아래 구역(styles/hero-globe.css)을 처음부터 펼쳐 둔다
+        if (/bot|crawl|spider|slurp|yeti|daumoa|inspectiontool/i.test(navigator.userAgent)) {
+          document.documentElement.classList.add('is-home-open');
+        }
       }
       // 언어 선택 화면은 스크롤이 잠긴 채 맨 위에서 시작해야 하므로 이전 스크롤 위치 복원을 끄고,
       // 바로 착지하는 경우(뒤로 가기 등)에는 보던 위치로 돌아가도록 복원을 켠다
@@ -114,10 +128,12 @@
     })();
   </script>
 
+  <!-- three.js는 hero-globe-3d.js를 다 받은 뒤에야 요청되므로 미리 받아 둔다(그 파일의 import와 주소가 같아야 한다) -->
+  <link rel="modulepreload" href="https://cdn.jsdelivr.net/npm/three@0.169.0/build/three.module.min.js" crossorigin>
   <link rel="stylesheet" href="styles/variables.css">
   <link rel="stylesheet" href="styles/common.css?v=20260929-35">
   <link rel="stylesheet" href="styles/home.css?v=20260929-33">
-  <link rel="stylesheet" href="styles/hero-globe.css?v=20260930-46">
+  <link rel="stylesheet" href="styles/hero-globe.css?v=20261230-47">
   <link rel="stylesheet" href="styles/hero-weather.css">
 </head>
 <body class="home-page">
@@ -1620,7 +1636,7 @@
   <script src="projects.js?v=20260930-2"></script>
   <script src="members.js?v=20260929-22"></script>
   <script src="achievements.js?v=20260930-26"></script>
-  <script src="home.js?v=20260930-44"></script>
-  <script type="module" src="hero-globe-3d.js?v=20261001-61"></script>
+  <script src="home.js?v=20261230-45"></script>
+  <script type="module" src="hero-globe-3d.js?v=20261230-62"></script>
 </body>
 </html>

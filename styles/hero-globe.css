@@ -43,10 +43,16 @@
   z-index: 3;
 }
 
-/* 인트로: hero-globe-3d.js가 점 크기에서 펼치기 시작할 때(.is-grown)까지 지구본을 0 크기로 숨겨 둔다.
-   WebGL이 없으면 has-webgl이 빠지므로 평면 폴백은 원래 크기로 보인다. */
+/* 인트로: hero-globe-3d.js가 점 크기에서 펼치기 시작할 때(.is-grown)까지 지구본을 숨겨 둔다. 0 크기나 opacity 0이면
+   브라우저가 아예 그려 두지 않아 펼쳐지는 순간 처음 그리느라 끊기므로, 눈에 보이지 않을 만큼 옅게(0.001) 둔다.
+   평면 폴백용 사진은 그동안 그리지 않는다. WebGL이 없으면 has-webgl이 빠지므로 평면 폴백은 원래대로 보인다. */
 html.has-webgl:not(.hero-landed) .hero-globe:not(.is-grown) {
-  transform: translate(-50%, -50%) scale(0);
+  opacity: 0.001;
+}
+
+html.has-webgl:not(.hero-landed) .hero-globe:not(.is-grown) .hero-globe-surface,
+html.has-webgl:not(.hero-landed) .hero-globe:not(.is-grown) .hero-globe-pin {
+  visibility: hidden;
 }
 
 .hero-globe-surface {
@@ -110,6 +116,7 @@ html.has-webgl:not(.hero-landed) .hero-globe:not(.is-grown) {
    흰 윤곽선(::before)과 흰 점선 위경도선만 보이게 한다. 그 위로 위성 텍스처가 북동쪽부터 입혀지고, 다 입혀지면
    hero-globe-3d.js가 .is-textured를 붙여 다크 바탕과 입체 음영을 1.4s에 걸쳐 되살린다. */
 html.has-webgl .hero-globe {
+  will-change: transform;
   background-color: #050e19;
   transition: background-color 1.4s ease, box-shadow 1.4s ease;
 }
@@ -564,18 +571,17 @@ html.hero-landed .hero-side-panel {
 }
 
 /* 3D 지구본 초기 진입 시 위도경도 라인 형성 및 텍스처 로딩 전까지 국기 아이콘 레이어를 숨겨
-   첫 페인트 시 국기가 번쩍 튀어나왔다 사라지는 깜빡임 증상을 방지한다.
+   첫 페인트 시 국기가 번쩍 튀어나왔다 사라지는 깜빡임 증상을 방지한다. 완전히 감추지(visibility·opacity 0) 않고
+   눈에 보이지 않을 만큼 옅게(0.001) 두어, 처음 그리는 부담을 지구본이 움직이기 전에 치른다.
    hero-globe-3d.js에서 3D 투영 준비가 끝나면 .is-projected가 부여되고,
    updateFlags()에서 위도경도 라인이 형성된 후 동경 순으로 부드럽게 팝업 등장한다 */
 html.has-webgl .hero-globe-flags:not(.is-projected) {
-  opacity: 0 !important;
-  visibility: hidden !important;
+  opacity: 0.001 !important;
   pointer-events: none !important;
   transition: none !important;
 }
 
 html.has-webgl .hero-globe-flags:not(.is-projected) .hero-globe-flag {
-  opacity: 0 !important;
   pointer-events: none !important;
 }
 
@@ -591,6 +597,11 @@ html.has-webgl .hero-globe-flags:not(.is-projected) .hero-globe-flag {
   transition: none;   /* 3D 투영 중에는 JS가 매 프레임 월드맵 텍스처와 완벽히 동기화하여 투명도를 제어한다 */
 }
 
+/* 3D에서는 국기마다 한 번만 그려 두고 transform·opacity만 바꾼다(배치 계산·다시 그리기 없음) */
+.hero-globe-flags.is-projected .hero-globe-flag {
+  will-change: transform, opacity;
+}
+
 .hero-globe-flags.is-dragging {
   cursor: grabbing;
 }
@@ -604,7 +615,7 @@ html.hero-landed .hero-globe-flags {
 }
 
 /* 버튼의 기준점(left/top)은 수도 지점이고, 국기는 그 위로 꼬리(핀)를 달고 서 있다.
-   3D에서는 JS가 left/top·opacity·--flag-scale을 매 프레임 갱신하고, WebGL이 없는
+   3D에서는 JS가 transform·opacity를 매 프레임 갱신하고, WebGL이 없는
    평면 폴백에서는 아래 --flag-x/--flag-y로 원 둘레에 고르게 놓인다. */
 .hero-globe-flag {
   --flag-scale: 1;
@@ -1288,4 +1299,24 @@ html.hero-landed .hero-globe-card-ring.is-draggable.is-dragging {
   .hero-globe-card-ring .hero-impact-card {
     animation: none;
   }
+}
+
+/* 언어를 고르기 전에는 스크롤이 잠겨 있어 첫 화면 아래 구역을 볼 수 없다. 그동안은 배치·글꼴·사진 불러오기를
+   미뤄 지구본 인트로에 자리를 내준다. 착지하면 home.js의 openBelowHeroAfterLanding()이 .is-home-opening으로 조금 더
+   미뤘다가 연출이 끝난 뒤 하나씩 펼친다. (.is-home-open은 검색 로봇용: index.html) */
+html:not(.hero-landed):not(.is-home-open) main > section:not(.hero-section),
+html:not(.hero-landed):not(.is-home-open) footer,
+html.is-home-opening main > section:not(.hero-section):not(.is-open),
+html.is-home-opening footer:not(.is-open) {
+  content-visibility: hidden;
+  contain-intrinsic-size: auto 900px;
+}
+
+/* 언어를 고르기 전 화면에 보이는 글자는 나라 코드와 좁은 화면의 안내 문구뿐이다. 그런데 숨어 있는 상단바·제목이 웹 글꼴
+   약 9MB를 불러와, 글꼴이 하나 도착할 때마다 화면 전체를 다시 배치하느라 지구본이 끊긴다. 그래서 인트로 동안은 시스템
+   글꼴로 둔다. 웹 글꼴 파일은 지구 텍스처 다음에 home.js의 prefetchHomeFiles()가 캐시에 받아 두고, 인트로가 끝나면
+   preloadHomeFonts()가 준비해 국기를 고르는 순간 켠다(준비가 덜 됐으면 착지할 때). */
+html:not(.hero-landed):not(.has-home-fonts) body,
+html:not(.hero-landed):not(.has-home-fonts) body * {
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif !important;
 }
