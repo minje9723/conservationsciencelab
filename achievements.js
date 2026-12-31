@@ -348,7 +348,7 @@ const achievements = [
     year: 2022,
     summary_en: "Comprehensive analysis of corrosion characteristics of excavated bronze artifacts according to their alloy ratio and microstructure from Songguk-ri site.",
     summary_ko: "송국리 유적 출토 고려시대 청동유물의 합금성분 및 미세조직에 따른 부식 특성 종합 분석.",
-    link: "http://kjmm.org/journal/view.php?viewtype=pubreader&number=869",
+    link: "https://kjmm.org/kjmm/ArticleDetail/RD_R/446254",
     doi: "10.3365/KJMM.2022.60.5.400",
     keywords: ["Goryeo Dynasty", "Bronze artifacts", "Alloy ratio", "Manufacturing technique", "Corrosion product"],
     keywords_ko: ["고려시대", "청동유물", "합금성분", "제작기법", "부식생성물"]
